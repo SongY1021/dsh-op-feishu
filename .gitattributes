@@ -1,0 +1,8 @@
+# Keep every text file LF in the repository and in the working tree, so the
+# published tarball and checkouts on Linux/macOS match Windows byte for byte.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.webp binary
+*.tgz binary

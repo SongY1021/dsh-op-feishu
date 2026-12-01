@@ -1,0 +1,43 @@
+{
+  "name": "dsh-op-feishu",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness plugin for Feishu: installs the official lark-cli, signs in with device flow, and adds read-only tools that turn a Feishu group chat into an event timeline.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "feishu",
+    "lark",
+    "lark-cli",
+    "im",
+    "timeline",
+    "incident"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "LICENSE",
+    "icon.svg"
+  ],
+  "engines": {
+    "node": ">=20.3",
+    "dsh": "^0.2.2-rc.3"
+  },
+  "scripts": {
+    "prepublishOnly": "node --check index.js && node -e \"for (const f of ['package.json','locale/en.json','locale/zh.json']) JSON.parse(require('fs').readFileSync(f,'utf8'))\""
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

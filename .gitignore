@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build and pack output
+*.tgz
+dist/
+
+# Local tooling
+.npm-cache/
+.pnpm-store/
+.pnpmtest/
+.clitest/
+.larktmp/
+
+# Logs and OS noise
+*.log
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/

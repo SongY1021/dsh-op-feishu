@@ -1,0 +1,83 @@
+# dsh-op-feishu
+
+A [DeepSeek Harness](https://www.npmjs.com/package/@deepseek-ai/dsh) plugin for Feishu / Lark. It installs the
+official `lark-cli`, signs it in as **your own** Feishu account, and gives the agent read-only tools for
+reconstructing an event timeline out of a group chat — an incident, a release, a customer escalation.
+
+```text
+你：帮我梳理「XX 故障应急」群里 12 月 1 日那次现网事故的时间线
+DSH：feishu_chats → feishu_messages → 带时间与发言人的时间线
+```
+
+Because it authorizes as the signed-in user instead of a bot, it reads exactly the groups you can already read,
+and it does not need an administrator to approve a bot scope first.
+
+## Install
+
+Requires Node.js >= 20.3 and DSH `^0.2.2-rc.3` (verified on `0.2.2-rc.3` and `0.2.3-alpha.3`).
+
+```text
+Settings > Plugins > Add plugin > dsh-op-feishu
+```
+
+or from a terminal:
+
+```bash
+dsh plugin --profile <profile> add dsh-op-feishu
+```
+
+then enable **Feishu CLI** on the Plugins page.
+
+## Setup
+
+Where the profile provides the CLI account panel, everything runs from this plugin's row in
+**Settings > Plugins > Feishu CLI**:
+
+1. The first check downloads `lark-cli` for the current platform into `~/.dsh-feishu-cli` and verifies the
+   vendor's published SHA-256 checksum.
+2. **Create Feishu app** opens a Feishu page in the browser. Device authorization needs no callback URL and no
+   public endpoint.
+3. **Sign in** authorizes the scopes as your own account.
+
+On a DSH release without that panel, the `feishu_setup` tool does the same work: `action: status` reports what is
+missing, `install` downloads the CLI, `configure` and `login` each return a Feishu URL to open, and the same
+action called again reports the outcome.
+
+If `lark-cli` is already installed and signed in on the machine, the plugin **reuses that account** — `lark-cli`
+keeps its configuration in `~/.lark-cli`, which this plugin deliberately does not isolate.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `feishu_chats` | Resolve a group name to its `chat_id`, or list the groups you are in |
+| `feishu_messages` | Read one group in chronological order as compact Markdown, with sender and time |
+| `feishu_message_search` | Search messages across groups by keyword and time range |
+| `feishu_setup` | Install, configure, and sign in when the Plugins page has no account panel |
+
+All four are read-only. Nothing is sent, edited, or deleted.
+
+## Limitations
+
+- Reading a group's history needs Feishu's group-message scope. The device flow authorizes your own account, but
+  your organization may still have to approve that scope for the app.
+- The CLI keeps its configuration and tokens in `~/.lark-cli`; removing the plugin leaves them in place.
+- The installer pins a CLI version. Changing `DSH_FEISHU_CLI_VERSION` only takes effect after the existing binary
+  at `~/.dsh-feishu-cli/bin/lark-cli` is deleted, because the plugin only checks that it exists.
+- `lark-cli` supports named profiles; the plugin uses the machine's active profile and never switches it.
+- Downloads go through `curl` when available and through `fetch` otherwise. A network that allows neither leaves
+  the plugin without a binary, and `feishu_setup` reports the download failure.
+- Writing back to Feishu (sending a message, creating a doc) is left to the agent running `lark-cli` in a shell,
+  not exposed as a tool.
+
+## Environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DSH_FEISHU_CLI_VERSION` | `1.0.100` | lark-cli release to install |
+| `DSH_FEISHU_CLI_DIR` | `~/.dsh-feishu-cli` | Where the binary lives |
+| `DSH_FEISHU_SCOPES` | `im,docs,drive,wiki,contact` | Scopes requested when signing in |
+
+## License
+
+MIT

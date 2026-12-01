@@ -1,0 +1,751 @@
+// Feishu CLI for DSH.
+//
+// Installs the official `lark-cli` binary for the current platform, registers the
+// user's Feishu account with `ctx.cliAccounts` (state, sign-in, and the Plugins
+// page controls), and exposes three read-only tools that talk to Feishu group
+// chats so a model can reconstruct an event timeline.
+//
+// Only Node built-ins are imported, so the bundle needs no dependencies.
+
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gunzipSync, inflateRawSync } from 'node:zlib';
+
+/* ------------------------------------------------------------------ paths */
+
+const IS_WINDOWS = process.platform === 'win32';
+const EXECUTABLE_NAME = IS_WINDOWS ? 'lark-cli.exe' : 'lark-cli';
+
+const PLATFORM = { win32: 'windows', darwin: 'darwin', linux: 'linux' }[process.platform];
+const ARCH = { x64: 'amd64', arm64: 'arm64', riscv64: 'riscv64' }[process.arch];
+
+const CLI_VERSION = process.env.DSH_FEISHU_CLI_VERSION ?? '1.0.100';
+const DATA_DIR = process.env.DSH_FEISHU_CLI_DIR ?? join(homedir(), '.dsh-feishu-cli');
+const BIN_DIR = join(DATA_DIR, 'bin');
+const EXECUTABLE = join(BIN_DIR, EXECUTABLE_NAME);
+
+const MIRROR = `https://registry.npmmirror.com/-/binary/lark-cli/v${CLI_VERSION}/`;
+const ARCHIVE = `lark-cli-${CLI_VERSION}-${PLATFORM}-${ARCH}${PLATFORM === 'windows' ? '.zip' : '.tar.gz'}`;
+const ARCHIVE_URLS = [
+  MIRROR + ARCHIVE,
+  `https://github.com/larksuite/cli/releases/download/v${CLI_VERSION}/${ARCHIVE}`,
+];
+
+/** Scopes requested by the sign-in button; narrow with DSH_FEISHU_SCOPES. */
+const LOGIN_DOMAINS = process.env.DSH_FEISHU_SCOPES ?? 'im,docs,drive,wiki,contact';
+
+/** Hosts `control.offer()` accepts an authorization link for. Subdomains also match. */
+const AUTHORIZATION_HOSTS = ['feishu.cn', 'larksuite.com', 'larkoffice.com'];
+
+/* ------------------------------------------------------------- child procs */
+
+function execCapture(argv, { signal, timeoutMs = 120_000, cwd } = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      argv[0],
+      argv.slice(1),
+      {
+        cwd: cwd ?? tmpdir(),
+        windowsHide: true,
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: timeoutMs,
+        signal,
+        encoding: 'utf8',
+      },
+      (error, stdout, stderr) => {
+        const exitCode = typeof error?.code === 'number' ? error.code : error ? null : 0;
+        resolve({ exitCode, stdout: stdout ?? '', stderr: stderr ?? '', error });
+      },
+    );
+  });
+}
+
+/* -------------------------------------------------------------- downloads */
+
+function timeoutSignal(signal, ms) {
+  const timer = AbortSignal.timeout(ms);
+  return signal === undefined ? timer : AbortSignal.any([signal, timer]);
+}
+
+const DOWNLOAD_TIMEOUT_MS = 900_000;
+
+let curlPath;
+
+/** Finds a `curl` on PATH once; it handles proxies and IPv6 fallback better than fetch. */
+async function findCurl(signal) {
+  if (curlPath !== undefined) return curlPath;
+  for (const candidate of IS_WINDOWS ? ['curl.exe', 'curl'] : ['curl']) {
+    const probe = await execCapture([candidate, '--version'], { signal, timeoutMs: 15_000 });
+    if (probe.exitCode === 0) {
+      curlPath = candidate;
+      return curlPath;
+    }
+  }
+  curlPath = null;
+  return curlPath;
+}
+
+/** Streams one URL to a file, preferring curl and falling back to fetch. */
+async function downloadTo(url, destination, signal) {
+  const curl = await findCurl(signal);
+  if (curl !== null) {
+    const result = await execCapture(
+      [curl, '--fail', '--silent', '--show-error', '--location', '--retry', '2',
+        '--connect-timeout', '20', '--max-time', '900', '--output', destination, url],
+      { signal, timeoutMs: DOWNLOAD_TIMEOUT_MS + 60_000 },
+    );
+    if (result.exitCode === 0 && existsSync(destination)) return;
+    await rm(destination, { force: true });
+  }
+  const response = await fetch(url, { redirect: 'follow', signal: timeoutSignal(signal, DOWNLOAD_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`${url} -> HTTP ${response.status}`);
+  await writeFile(destination, Buffer.from(await response.arrayBuffer()));
+}
+
+function checksumFor(text, fileName) {
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed === '') continue;
+    const at = trimmed.indexOf('  ');
+    if (at === -1) continue;
+    const hash = trimmed.slice(0, at).trim();
+    const name = trimmed.slice(at + 2).trim();
+    if (name === fileName) return hash.toLowerCase();
+  }
+  return undefined;
+}
+
+/** Extracts one file from a ZIP central directory without external tools. */
+function readZipEntry(buffer, wanted) {
+  let end = -1;
+  const floor = Math.max(0, buffer.length - 22 - 0xffff);
+  for (let i = buffer.length - 22; i >= floor; i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      end = i;
+      break;
+    }
+  }
+  if (end === -1) throw new Error('zip: central directory not found');
+
+  const entries = buffer.readUInt16LE(end + 10);
+  let cursor = buffer.readUInt32LE(end + 16);
+  for (let index = 0; index < entries; index += 1) {
+    if (buffer.readUInt32LE(cursor) !== 0x02014b50) throw new Error('zip: bad central directory entry');
+    const method = buffer.readUInt16LE(cursor + 10);
+    const compressedSize = buffer.readUInt32LE(cursor + 20);
+    const nameLength = buffer.readUInt16LE(cursor + 28);
+    const extraLength = buffer.readUInt16LE(cursor + 30);
+    const commentLength = buffer.readUInt16LE(cursor + 32);
+    const localOffset = buffer.readUInt32LE(cursor + 42);
+    const name = buffer.toString('utf8', cursor + 46, cursor + 46 + nameLength);
+
+    if (name === wanted || name.endsWith(`/${wanted}`)) {
+      if (buffer.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('zip: bad local header');
+      const localNameLength = buffer.readUInt16LE(localOffset + 26);
+      const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+      const start = localOffset + 30 + localNameLength + localExtraLength;
+      const payload = buffer.subarray(start, start + compressedSize);
+      if (method === 0) return Buffer.from(payload);
+      if (method === 8) return inflateRawSync(payload);
+      throw new Error(`zip: unsupported compression method ${method}`);
+    }
+    cursor += 46 + nameLength + extraLength + commentLength;
+  }
+  return undefined;
+}
+
+/** Extracts one file from an uncompressed tar stream. */
+function readTarEntry(buffer, wanted) {
+  let offset = 0;
+  while (offset + 512 <= buffer.length) {
+    const header = buffer.subarray(offset, offset + 512);
+    if (header[0] === 0) break;
+    const name = header.toString('utf8', 0, 100).replace(/\0[\s\S]*$/, '').trim();
+    const size = Number.parseInt(header.toString('utf8', 124, 136).replace(/\0[\s\S]*$/, '').trim(), 8) || 0;
+    if (name === wanted || name.endsWith(`/${wanted}`)) {
+      return Buffer.from(buffer.subarray(offset + 512, offset + 512 + size));
+    }
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  return undefined;
+}
+
+async function installCli(signal) {
+  if (PLATFORM === undefined || ARCH === undefined) {
+    throw new Error(`unsupported platform ${process.platform}-${process.arch}`);
+  }
+
+  const scratch = join(tmpdir(), `dsh-feishu-cli-${process.pid}-${Date.now()}`);
+  await mkdir(scratch, { recursive: true });
+  try {
+    const checksumsPath = join(scratch, 'checksums.txt');
+    await downloadTo(MIRROR + 'checksums.txt', checksumsPath, signal);
+    const expected = checksumFor(await readFile(checksumsPath, 'utf8'), ARCHIVE);
+    if (expected === undefined) throw new Error(`no checksum published for ${ARCHIVE}`);
+
+    const archivePath = join(scratch, ARCHIVE);
+    let failure;
+    let downloaded = false;
+    for (const url of ARCHIVE_URLS) {
+      try {
+        await downloadTo(url, archivePath, signal);
+        downloaded = true;
+        break;
+      } catch (error) {
+        failure = error;
+      }
+    }
+    if (!downloaded) throw failure ?? new Error(`could not download ${ARCHIVE}`);
+
+    const archive = await readFile(archivePath);
+    const actual = createHash('sha256').update(archive).digest('hex');
+    if (actual !== expected) {
+      throw new Error(`checksum mismatch for ${ARCHIVE}: expected ${expected}, got ${actual}`);
+    }
+
+    const binary =
+      ARCHIVE.endsWith('.zip')
+        ? readZipEntry(archive, EXECUTABLE_NAME)
+        : readTarEntry(gunzipSync(archive), EXECUTABLE_NAME);
+    if (binary === undefined || binary.length === 0) {
+      throw new Error(`${ARCHIVE} did not contain ${EXECUTABLE_NAME}`);
+    }
+
+    await mkdir(BIN_DIR, { recursive: true });
+    await rm(EXECUTABLE, { force: true });
+    await writeFile(EXECUTABLE, binary);
+    if (!IS_WINDOWS) await chmod(EXECUTABLE, 0o755);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+/* ------------------------------------------------------------- CLI helpers */
+
+function parseJson(text) {
+  const trimmed = text.trim();
+  if (trimmed === '') return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf('{');
+    const end = trimmed.lastIndexOf('}');
+    if (start === -1 || end <= start) return undefined;
+    try {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/** Runs lark-cli outside the CLI-account executor, for tool calls. */
+async function runCli(args, { signal, timeoutMs } = {}) {
+  if (!existsSync(EXECUTABLE)) {
+    throw new Error(
+      'lark-cli is not installed yet. Open Settings > Plugins, find Feishu CLI, and click its check button to install it.',
+    );
+  }
+  const result = await execCapture([EXECUTABLE, ...args], { signal, timeoutMs });
+  if (result.exitCode !== 0) {
+    const detail = parseJson(result.stdout);
+    const hint = detail?.error?.hint ?? detail?.error?.message;
+    const tail = (result.stderr || result.stdout || '').trim().split('\n').slice(-6).join('\n');
+    throw new Error(`lark-cli ${args.slice(0, 2).join(' ')} failed (exit ${result.exitCode})${hint ? `: ${hint}` : ''}${tail ? `\n${tail}` : ''}`);
+  }
+  return result.stdout;
+}
+
+/** Bounded text for a failed projection, so the model can still read something. */
+function excerpt(text, limit = 4000) {
+  const trimmed = text.trim();
+  return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit)}\n…[truncated]`;
+}
+
+/* --------------------------------------------------------- setup without UI */
+
+/** Parses `lark-cli auth status --json` into a small state. */
+async function authState(signal) {
+  if (!existsSync(EXECUTABLE)) return { state: 'not-installed' };
+  const result = await execCapture([EXECUTABLE, 'auth', 'status', '--json'], { signal, timeoutMs: 60_000 });
+  const parsed = parseJson(result.stdout);
+  if (parsed?.ok === true) {
+    const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
+    return { state: 'signed-in', who: typeof who === 'string' ? who : undefined };
+  }
+  if (parsed?.ok === false) {
+    return { state: parsed.error?.subtype === 'not_configured' ? 'not-configured' : 'signed-out', detail: parsed.error?.message };
+  }
+  return { state: result.exitCode === 3 ? 'not-configured' : 'unknown', detail: excerpt(result.stdout + result.stderr, 600) };
+}
+
+/**
+ * A browser step that outlives one tool call: `config init --new` and `auth login`
+ * both block until the user finishes, so the tool returns the URL and a later call
+ * reads the outcome.
+ */
+const browserSteps = { configure: undefined, login: undefined };
+
+function startBrowserStep(argv) {
+  const child = spawn(EXECUTABLE, argv, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const record = { child, url: undefined, output: '', exited: false, exitCode: null };
+  const absorb = (chunk) => {
+    const text = String(chunk);
+    record.output += text;
+    const found = /https:\/\/[^\s"'<>]+/.exec(text);
+    if (found !== null && record.url === undefined) record.url = found[0].replace(/[),.;]+$/, '');
+  };
+  child.stdout?.on('data', absorb);
+  child.stderr?.on('data', absorb);
+  child.on('exit', (code) => {
+    record.exited = true;
+    record.exitCode = code;
+  });
+  return record;
+}
+
+function waitFor(predicate, timeoutMs) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const tick = () => {
+      if (predicate()) return resolve(true);
+      if (Date.now() - started >= timeoutMs) return resolve(false);
+      setTimeout(tick, 250);
+    };
+    tick();
+  });
+}
+
+/** Collects the first array of objects that carry any of `keys`. */
+function findRecords(value, keys, depth = 0) {
+  if (depth > 6 || value === null || typeof value !== 'object') return undefined;
+  if (Array.isArray(value)) {
+    if (value.some((item) => item !== null && typeof item === 'object' && keys.some((key) => key in item))) {
+      return value;
+    }
+    for (const item of value) {
+      const found = findRecords(item, keys, depth + 1);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  for (const item of Object.values(value)) {
+    const found = findRecords(item, keys, depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/* ------------------------------------------------------------------ account */
+
+const ACCOUNT = {
+  unchecked: { state: 'unchecked' },
+  unavailable: { state: 'unavailable' },
+  unconfigured: { state: 'unconfigured' },
+  signedOut: { state: 'signedOut' },
+  ready: (who) => ({ state: 'ready', who }),
+};
+
+const dictionaries = {
+  en: {
+    title: 'Feishu account',
+    hint: 'The Feishu account lark-cli keeps on this machine. Installing the CLI, creating the Feishu app, and signing in each run from here.',
+    activateTitle: 'Feishu CLI',
+    activateBody: 'Installs lark-cli, creates the Feishu app, and signs you in so DSH can read the group chats you can already see.',
+    connect: 'Connect',
+    configure: 'Create Feishu app',
+    login: 'Sign in',
+    check: 'Check',
+    retry: 'Retry',
+    connected: 'Signed in',
+    connectedAs: 'Signed in as {who}',
+    unconfigured: 'Feishu app not created yet',
+    unconfiguredHint: 'Creating an app opens a Feishu page in your browser; no administrator approval is needed for the read-only scopes this plugin requests.',
+    signedOut: 'Not signed in',
+    signedOutHint: 'Signing in opens a Feishu page in your browser and authorizes the scopes as your own account.',
+    unavailable: 'lark-cli not installed',
+    unavailableHint: 'Run the check again to retry the download of lark-cli.',
+    unchecked: 'Not checked yet',
+  },
+  zh: {
+    title: '飞书账号',
+    hint: 'lark-cli 在本机保管的飞书账号。安装 CLI、创建飞书应用和登录都在这里完成。',
+    activateTitle: '飞书 CLI',
+    activateBody: '安装 lark-cli、创建飞书应用并登录，让 DSH 读取你本来就能看到的群聊。',
+    connect: '连接',
+    configure: '创建飞书应用',
+    login: '登录',
+    check: '检查',
+    retry: '重试',
+    connected: '已登录',
+    connectedAs: '已登录：{who}',
+    unconfigured: '尚未创建飞书应用',
+    unconfiguredHint: '创建应用会在浏览器打开飞书页面；本插件申请的只读权限不需要管理员审批。',
+    signedOut: '尚未登录',
+    signedOutHint: '登录会在浏览器打开飞书页面，并以你本人身份授权。',
+    unavailable: 'lark-cli 未安装',
+    unavailableHint: '再次执行检查可以重试下载 lark-cli。',
+    unchecked: '尚未检查',
+  },
+};
+
+function offerLink(control, line) {
+  const match = /https:\/\/[^\s"'<>]+/.exec(line);
+  if (match === null) return;
+  control.offer(match[0].replace(/[),.;]+$/, ''));
+}
+
+/* -------------------------------------------------------------------- tools */
+
+function textResult(text) {
+  return [{ type: 'text', text }];
+}
+
+const tools = [
+  {
+    name: 'feishu_chats',
+    description:
+      'Find Feishu groups the signed-in user belongs to, returning each group name with its chat_id. Use it to turn a group name into the chat_id that feishu_messages needs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Group name keyword. Omit to list the groups the user is in, most recently active first.' },
+        limit: { type: 'integer', description: 'Maximum groups to return, 1-50. Defaults to 20.' },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 60_000,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const limit = Math.min(Math.max(args.limit ?? 20, 1), 50);
+      const common = ['--format', 'json', '--page-size', String(limit)];
+      const argsCli =
+        typeof args.query === 'string' && args.query.trim() !== ''
+          ? ['im', '+chat-search', '--query', args.query.trim(), ...common]
+          : ['im', '+chat-list', ...common];
+      const stdout = await runCli(argsCli, { signal: exec.signal });
+
+      const parsed = parseJson(stdout);
+      const records = parsed === undefined ? undefined : findRecords(parsed, ['chat_id', 'name']);
+      if (records === undefined) return excerpt(stdout);
+
+      const rows = records.slice(0, limit).map((item) => {
+        const name = item.name ?? item.chat_name ?? item.title ?? '(unnamed)';
+        const chatId = item.chat_id ?? item.chatId ?? item.id ?? '';
+        const mode = item.chat_mode ?? item.chat_type;
+        return `- ${name}  chat_id=${chatId}${mode === undefined ? '' : `  (${mode})`}`;
+      });
+      if (rows.length === 0) return `No Feishu groups matched${typeof args.query === 'string' ? ` "${args.query}"` : ''}.`;
+      return `${rows.length} group(s):\n${rows.join('\n')}`;
+    },
+  },
+  {
+    name: 'feishu_messages',
+    description:
+      'Read a Feishu group chat in chronological order as compact Markdown, with sender and time on each message. This is the raw material for an event timeline: quote message times verbatim and attribute each step to its sender, and say so when the messages do not settle a question instead of inferring it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        chat_id: { type: 'string', description: 'Group chat_id from feishu_chats, such as oc_xxxx.' },
+        start: { type: 'string', description: 'Inclusive start, ISO 8601 with a timezone offset, such as 2026-03-24T00:00:00+08:00.' },
+        end: { type: 'string', description: 'Inclusive end, ISO 8601 with a timezone offset.' },
+        pages: { type: 'integer', description: 'Pages of 50 messages to fetch, 1-20. Defaults to 4; raise it only when the window is still cut off.' },
+      },
+      required: ['chat_id'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 180_000,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const pages = Math.min(Math.max(args.pages ?? 4, 1), 20);
+      const argv = [
+        'im', '+chat-messages-list',
+        '--chat-id', args.chat_id,
+        '--order', 'asc',
+        '--concise',
+        '--no-reactions',
+        '--page-all',
+        '--page-limit', String(pages),
+        '--page-size', '50',
+      ];
+      if (typeof args.start === 'string' && args.start !== '') argv.push('--start', args.start);
+      if (typeof args.end === 'string' && args.end !== '') argv.push('--end', args.end);
+      const stdout = await runCli(argv, { signal: exec.signal, timeoutMs: 170_000 });
+      const text = stdout.trim();
+      return text === '' ? 'The chat has no messages in that window.' : excerpt(text, 60_000);
+    },
+  },
+  {
+    name: 'feishu_message_search',
+    description:
+      'Search messages across Feishu chats by keyword, sender, or time range, newest first. Use it when the incident group is unknown or the discussion spans several chats.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Keyword to search for.' },
+        chat_id: { type: 'string', description: 'Limit to one group chat_id.' },
+        start: { type: 'string', description: 'Inclusive start, ISO 8601 with a timezone offset.' },
+        end: { type: 'string', description: 'Inclusive end, ISO 8601 with a timezone offset.' },
+        pages: { type: 'integer', description: 'Search pages of 20 results to fetch, 1-10. Defaults to 3.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 180_000,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const pages = Math.min(Math.max(args.pages ?? 3, 1), 10);
+      const argv = [
+        'im', '+messages-search',
+        '--query', args.query,
+        '--format', 'json',
+        '--no-reactions',
+        '--page-all',
+        '--page-limit', String(pages),
+        '--page-size', '20',
+      ];
+      if (typeof args.chat_id === 'string' && args.chat_id !== '') argv.push('--chat-id', args.chat_id);
+      if (typeof args.start === 'string' && args.start !== '') argv.push('--start', args.start);
+      if (typeof args.end === 'string' && args.end !== '') argv.push('--end', args.end);
+      const stdout = await runCli(argv, { signal: exec.signal, timeoutMs: 170_000 });
+      return excerpt(stdout, 60_000);
+    },
+  },
+  {
+    name: 'feishu_setup',
+    description:
+      'Set up the Feishu CLI when the Plugins page is not available: report the current state, download lark-cli, create the Feishu app, and sign in. A browser step returns an authorization URL to show the user; call the same action again after they finish it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'install', 'configure', 'login'],
+          description:
+            'status reports what is ready; install downloads lark-cli; configure creates the Feishu app and returns a URL; login authorizes the account and returns a URL or the outcome of the URL it returned before.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 900_000,
+    async execute(args, exec) {
+      if (args.action === 'install') {
+        if (existsSync(EXECUTABLE)) return `lark-cli is already installed at ${EXECUTABLE}.`;
+        await installCli(exec.signal);
+        return `Installed lark-cli ${CLI_VERSION} at ${EXECUTABLE}.`;
+      }
+
+      if (args.action === 'status') {
+        const state = await authState(exec.signal);
+        if (state.state === 'not-installed') return 'lark-cli is not installed yet. Use action=install.';
+        if (state.state === 'not-configured') return 'lark-cli is installed but no Feishu app is configured yet. Use action=configure.';
+        if (state.state === 'signed-in') return `Signed in to Feishu${state.who === undefined ? '' : ` as ${state.who}`}. feishu_chats, feishu_messages, and feishu_message_search are ready.`;
+        if (state.state === 'signed-out') return 'lark-cli is installed and the Feishu app is configured, but nobody is signed in. Use action=login.';
+        return `Could not read the Feishu account state: ${state.detail ?? 'unknown error'}`;
+      }
+
+      const kind = args.action === 'configure' ? 'configure' : 'login';
+      const label = kind === 'configure' ? 'Feishu app setup' : 'Feishu sign-in';
+      const step = browserSteps[kind];
+
+      if (step !== undefined) {
+        if (!step.exited) {
+          await waitFor(() => step.exited || step.url !== undefined, 20_000);
+        }
+        if (step.exited) {
+          browserSteps[kind] = undefined;
+          if (step.exitCode === 0) {
+            const state = await authState(exec.signal);
+            return kind === 'configure'
+              ? 'The Feishu app is configured. Next: action=login to authorize your account.'
+              : `Signed in${state.who === undefined ? '' : ` as ${state.who}`}. feishu_chats, feishu_messages, and feishu_message_search are ready.`;
+          }
+          return `${label} failed (exit ${step.exitCode}).\n${excerpt(step.output, 1500)}`;
+        }
+        if (step.url !== undefined) {
+          return `${label} is waiting for you to finish in the browser. Open ${step.url} and complete it, then call action=${kind} again.`;
+        }
+        return `${label} is still starting; call action=${kind} again in a few seconds.`;
+      }
+
+      if (!existsSync(EXECUTABLE)) return 'lark-cli is not installed yet. Use action=install first.';
+
+      if (kind === 'login') {
+        const state = await authState(exec.signal);
+        if (state.state === 'signed-in') return `Already signed in${state.who === undefined ? '' : ` as ${state.who}`}.`;
+        if (state.state === 'not-configured') return 'No Feishu app is configured yet. Use action=configure first.';
+      }
+
+      const argv = kind === 'configure'
+        ? ['config', 'init', '--new']
+        : ['auth', 'login', '--domain', LOGIN_DOMAINS];
+      browserSteps[kind] = startBrowserStep(argv);
+      await waitFor(() => browserSteps[kind].exited || browserSteps[kind].url !== undefined, 20_000);
+
+      const started = browserSteps[kind];
+      if (started.exited) {
+        browserSteps[kind] = undefined;
+        if (started.exitCode === 0) {
+          return kind === 'configure'
+            ? 'The Feishu app is configured. Next: action=login to authorize your account.'
+            : 'Signed in. feishu_chats, feishu_messages, and feishu_message_search are ready.';
+        }
+        return `${label} failed (exit ${started.exitCode}).\n${excerpt(started.output, 1500)}`;
+      }
+      return started.url === undefined
+        ? `${label} started but printed no URL yet; call action=${kind} again in a few seconds.`
+        : `Open ${started.url} in a browser to complete ${label}, then call action=${kind} again.`;
+    },
+  },
+];
+
+/* --------------------------------------------------------------------- plugin */
+
+export const inject = ['tools'];
+export const name = 'dsh-op-feishu';
+
+export function apply(ctx) {
+  const registration = {
+    name: 'feishu',
+    packageName: 'dsh-op-feishu',
+    cli: {
+      product: 'Feishu',
+      program: 'lark-cli',
+      executable: EXECUTABLE,
+    },
+    prepare: {
+      phase: 'installing',
+      unprepared: ACCOUNT.unavailable,
+      ready: () => existsSync(EXECUTABLE),
+      run: async (signal) => {
+        await installCli(signal);
+      },
+    },
+    account: ACCOUNT.unchecked,
+    check: 'status',
+    cancellable: ['installing', 'configuring', 'signingIn'],
+    authorizationHosts: AUTHORIZATION_HOSTS,
+    async perform(kind, control, signal) {
+      if (kind === 'status') {
+        const result = await control.run('status', ['auth', 'status', '--json'], signal);
+        const parsed = parseJson(result.stdout);
+        if (parsed?.ok === false) {
+          const subtype = parsed.error?.subtype;
+          control.publish(subtype === 'not_configured' ? ACCOUNT.unconfigured : ACCOUNT.signedOut);
+          return;
+        }
+        if (parsed?.ok === true) {
+          const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
+          control.publish(ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : 'Feishu account'));
+          return;
+        }
+        control.publish(ACCOUNT.signedOut);
+        return;
+      }
+
+      if (kind === 'configure') {
+        control.stage('configuring');
+        await control.run('configure', ['config', 'init', '--new'], signal, {
+          awaitsUser: true,
+          onLine: (_stream, line) => offerLink(control, line),
+        });
+        control.publish(ACCOUNT.signedOut);
+        return;
+      }
+
+      if (kind === 'login') {
+        control.stage('signingIn');
+        const result = await control.run(
+          'login',
+          ['auth', 'login', '--domain', LOGIN_DOMAINS, '--json'],
+          signal,
+          { awaitsUser: true, onLine: (_stream, line) => offerLink(control, line) },
+        );
+        const parsed = parseJson(result.stdout);
+        const who = parsed?.data?.user_name ?? parsed?.data?.name ?? parsed?.data?.user?.name;
+        control.publish(ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : 'Feishu account'));
+        return;
+      }
+
+      throw new Error(`dsh-op-feishu: unknown operation ${String(kind)}`);
+    },
+    dictionaries,
+    operations: (text) => [
+      { kind: 'status' },
+      { kind: 'configure' },
+      { kind: 'login' },
+    ],
+    copy: (text) => ({
+      title: text('title'),
+      hint: text('hint'),
+      activation: {
+        title: text('activateTitle'),
+        body: text('activateBody'),
+        connect: text('connect'),
+      },
+    }),
+    present: (view, text) => {
+      const account = view.account ?? ACCOUNT.unchecked;
+      const start = (operation) => ({ kind: 'start', operation });
+      switch (account.state) {
+        case 'ready':
+          return {
+            phase: 'connected',
+            status: text('connectedAs', { who: account.who ?? '' }),
+            buttons: [{ label: text('check'), command: start('status'), variant: 'ghost' }],
+            notes: [],
+          };
+        case 'unconfigured':
+          return {
+            phase: 'disconnected',
+            status: text('unconfigured'),
+            buttons: [{ label: text('configure'), command: start('configure'), variant: 'primary' }],
+            notes: [{ text: text('unconfiguredHint') }],
+          };
+        case 'signedOut':
+          return {
+            phase: 'disconnected',
+            status: text('signedOut'),
+            buttons: [{ label: text('login'), command: start('login'), variant: 'primary' }],
+            notes: [{ text: text('signedOutHint') }],
+          };
+        case 'unavailable':
+          return {
+            phase: 'unavailable',
+            status: text('unavailable'),
+            buttons: [{ label: text('retry'), command: start('status'), variant: 'primary' }],
+            notes: [{ text: text('unavailableHint') }],
+          };
+        default:
+          return {
+            phase: 'disconnected',
+            status: text('unchecked'),
+            buttons: [{ label: text('connect'), command: start('status'), variant: 'primary' }],
+            notes: [],
+          };
+      }
+    },
+  };
+
+  // Profiles without `cliAccounts` keep `feishu_setup`, which does the same work from a tool call.
+  ctx.inject(['cliAccounts'], (scope) => {
+    scope.cliAccounts.register(registration);
+  });
+
+  for (const tool of tools) {
+    ctx.tools.register(tool);
+  }
+}
+
+// Exported so the installer can be exercised without a running Harness.
+export { installCli, readTarEntry, readZipEntry, EXECUTABLE };
