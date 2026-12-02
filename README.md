@@ -43,6 +43,11 @@ Where the profile provides the CLI account panel, everything runs from this plug
 
 The check the page runs on its own never downloads anything: it only reports which of these steps is next.
 
+**Sign in never fabricates success.** The row reports *Signed in* only when `lark-cli auth status` actually
+returns a signed-in account. A failed or cancelled step leaves the account in its previous state and prints
+the CLI's own reason under the status line, so *Sign in* before *Create Feishu app* tells you to create the
+app instead of pretending to be signed in.
+
 On a DSH release without that panel, the `feishu_setup` tool does the same work: `action: status` reports what is
 missing, `install` downloads the CLI, `configure` and `login` each return a Feishu URL to open, and the same
 action called again reports the outcome.

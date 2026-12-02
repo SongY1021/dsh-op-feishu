@@ -255,7 +255,7 @@ async function runCli(args, { signal, timeoutMs, input } = {}) {
   }
   const result = await execCapture([EXECUTABLE, ...args], { signal, timeoutMs, input });
   if (result.exitCode !== 0) {
-    const detail = parseJson(result.stdout);
+    const detail = parseCliJson(result);
     const hint = detail?.error?.hint ?? detail?.error?.message;
     const tail = (result.stderr || result.stdout || '').trim().split('\n').slice(-6).join('\n');
     throw new Error(`lark-cli ${args.slice(0, 2).join(' ')} failed (exit ${result.exitCode})${hint ? `: ${hint}` : ''}${tail ? `\n${tail}` : ''}`);
@@ -277,11 +277,26 @@ function firstUrl(text) {
 
 /* --------------------------------------------------------- setup without UI */
 
+/**
+ * Reads the JSON a command printed, from stdout or stderr.
+ *
+ * lark-cli writes its `--json` error payload to stderr on Windows, so parsing stdout alone
+ * silently turned every failure into "not signed in".
+ */
+function parseCliJson(result) {
+  return parseJson(result?.stdout ?? '') ?? parseJson(result?.stderr ?? '');
+}
+
+/** The `error` object lark-cli prints, when it printed one. */
+function cliError(result) {
+  return parseCliJson(result)?.error;
+}
+
 /** Parses `lark-cli auth status --json` into a small state. */
 async function authState(signal) {
   if (!existsSync(EXECUTABLE)) return { state: 'not-installed' };
   const result = await execCapture([EXECUTABLE, 'auth', 'status', '--json'], { signal, timeoutMs: 60_000 });
-  const parsed = parseJson(result.stdout);
+  const parsed = parseCliJson(result);
   if (parsed?.ok === true) {
     const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
     return { state: 'signed-in', who: typeof who === 'string' ? who : undefined };
@@ -772,17 +787,25 @@ function describeWrite(name, args) {
 }
 
 export function apply(ctx) {
-  /** Maps one `auth status --json` payload to the account the page shows. */
-  const interpret = (stdout) => {
-    const parsed = parseJson(stdout);
+  /** Maps one `auth status --json` result to the account the page shows. */
+  const interpret = (result) => {
+    const parsed = parseCliJson(result);
     if (parsed?.ok === true) {
       const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
-      return ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : 'Feishu account');
+      return ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : undefined);
     }
     if (parsed?.ok === false) {
       return parsed.error?.subtype === 'not_configured' ? ACCOUNT.unconfigured : ACCOUNT.signedOut;
     }
-    return ACCOUNT.signedOut;
+    // No payload at all: report what the exit code says instead of guessing a signed-out account.
+    return result?.exitCode === 3 ? ACCOUNT.unconfigured : ACCOUNT.signedOut;
+  };
+
+  /** Turns a failed command into the reason the page shows, using the CLI's own error text. */
+  const failureOf = (result, fallback) => {
+    const error = cliError(result);
+    const reason = error?.hint ?? error?.message ?? fallback;
+    return `${reason}${error?.subtype === undefined ? '' : ` [${error.type ?? 'error'}/${error.subtype}]`}`;
   };
 
   const requireInstalled = () => {
@@ -798,30 +821,45 @@ export function apply(ctx) {
         await installCli(signal);
       }
       const result = await control.run('status', ['auth', 'status', '--json'], signal);
-      control.publish(interpret(result.stdout));
+      control.publish(interpret(result));
       return;
     }
 
     if (kind === 'status') {
       requireInstalled();
       const result = await control.run('status', ['auth', 'status', '--json'], signal);
-      control.publish(interpret(result.stdout));
+      control.publish(interpret(result));
       return;
     }
 
     if (kind === 'configure') {
       requireInstalled();
       control.stage('configuring');
-      await control.run('configure', ['config', 'init', '--new'], signal, {
+      const result = await control.run('configure', ['config', 'init', '--new', '--json'], signal, {
         awaitsUser: true,
         onLine: (_stream, line) => offerLink(control, line),
       });
-      control.publish(ACCOUNT.signedOut);
+      // A browser step that the user cancelled or that failed must not look like a fresh app.
+      if (result.exitCode !== 0) {
+        control.publish(ACCOUNT.unconfigured);
+        throw new Error(failureOf(result, `config init exited ${String(result.exitCode)}`));
+      }
+      // Re-read the truth rather than assuming the app is configured now.
+      const after = await control.run('status', ['auth', 'status', '--json'], signal);
+      control.publish(interpret(after));
       return;
     }
 
     if (kind === 'login') {
       requireInstalled();
+      // `auth login` exits immediately with not_configured when no app exists, and the page would
+      // otherwise report a sign-in that never happened.
+      const before = await control.run('status', ['auth', 'status', '--json'], signal);
+      const state = interpret(before);
+      if (state.state === 'unconfigured') {
+        control.publish(state);
+        throw new Error('No Feishu app is configured yet: press "Create Feishu app" first.');
+      }
       control.stage('signingIn');
       const result = await control.run(
         'login',
@@ -829,9 +867,14 @@ export function apply(ctx) {
         signal,
         { awaitsUser: true, onLine: (_stream, line) => offerLink(control, line) },
       );
-      const parsed = parseJson(result.stdout);
+      if (result.exitCode !== 0) {
+        const after = await control.run('status', ['auth', 'status', '--json'], signal);
+        control.publish(interpret(after));
+        throw new Error(failureOf(result, `auth login exited ${String(result.exitCode)}`));
+      }
+      const parsed = parseCliJson(result);
       const who = parsed?.data?.user_name ?? parsed?.data?.name ?? parsed?.data?.user?.name;
-      control.publish(who === undefined ? ACCOUNT.ready('Feishu account') : ACCOUNT.ready(who));
+      control.publish(ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : undefined));
       return;
     }
 
@@ -899,7 +942,9 @@ export function apply(ctx) {
         case 'ready':
           return {
             phase: 'connected',
-            status: text('connectedAs', { who: account.who ?? '' }),
+            status: typeof account.who === 'string' && account.who !== ''
+              ? text('connectedAs', { who: account.who })
+              : text('connected'),
             buttons: [{ label: text('check'), command: start('status'), variant: 'ghost' }],
             notes,
           };
