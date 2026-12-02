@@ -37,16 +37,17 @@ Where the profile provides the CLI account panel, everything runs from this plug
    vendor's published SHA-256 checksum. It is a one-time step of a few minutes; the page stays on
    *installing* until it finishes, and only one account action runs at a time, so wait for it instead of
    clicking again.
-2. **Create Feishu app** opens a Feishu page in the browser. Device authorization needs no callback URL and no
-   public endpoint.
+2. **Initialize** opens a Feishu page in the browser to set up app credentials — by default it creates a new
+   app; run `lark-cli config init --app-id <id> --app-secret-stdin` first to reuse an existing one, and this
+   step is then skipped. Device authorization needs no callback URL and no public endpoint.
 3. **Sign in** authorizes the scopes as your own account.
 
 The check the page runs on its own never downloads anything: it only reports which of these steps is next.
 
 **Sign in never fabricates success.** The row reports *Signed in* only when `lark-cli auth status` actually
 returns a signed-in account. A failed or cancelled step leaves the account in its previous state and prints
-the CLI's own reason under the status line, so *Sign in* before *Create Feishu app* tells you to create the
-app instead of pretending to be signed in.
+the CLI's own reason under the status line, so *Sign in* before *Initialize* tells you to initialize app
+credentials instead of pretending to be signed in.
 
 On a DSH release without that panel, the `feishu_setup` tool does the same work: `action: status` reports what is
 missing, `install` downloads the CLI, `configure` and `login` each return a Feishu URL to open, and the same

@@ -405,18 +405,18 @@ const dictionaries = {
     title: 'Feishu account',
     hint: 'The Feishu account lark-cli keeps on this machine. Installing the CLI, creating the Feishu app, and signing in each run from here.',
     activateTitle: 'Feishu CLI',
-    activateBody: 'Installs lark-cli, creates the Feishu app, and signs you in so DSH can read the group chats you can already see.',
+    activateBody: 'Installs lark-cli, initializes app credentials, and signs you in so DSH can read the group chats you can already see.',
     connect: 'Connect',
     install: 'Install CLI',
-    configure: 'Create Feishu app',
+    configure: 'Initialize',
     login: 'Sign in',
     check: 'Check',
     retry: 'Retry',
     failed: 'The last attempt failed',
     connected: 'Signed in',
     connectedAs: 'Signed in as {who}',
-    unconfigured: 'Feishu app not created yet',
-    unconfiguredHint: 'Creating an app opens a Feishu page in your browser; no administrator approval is needed for the read-only scopes this plugin requests.',
+    unconfigured: 'Not initialized yet',
+    unconfiguredHint: 'Initializing opens a Feishu page in your browser to set up app credentials. It creates a new app by default; to use an existing one, run lark-cli config init --app-id <id> --app-secret-stdin first and this step will be skipped.',
     signedOut: 'Not signed in',
     signedOutHint: 'Signing in opens a Feishu page in your browser and authorizes the scopes as your own account.',
     unavailable: 'lark-cli not installed',
@@ -425,20 +425,20 @@ const dictionaries = {
   },
   zh: {
     title: '飞书账号',
-    hint: 'lark-cli 在本机保管的飞书账号。安装 CLI、创建飞书应用和登录都在这里完成。',
+    hint: 'lark-cli 在本机保管的飞书账号。安装 CLI、初始化应用凭证和登录都在这里完成。',
     activateTitle: '飞书 CLI',
-    activateBody: '安装 lark-cli、创建飞书应用并登录，让 DSH 读取你本来就能看到的群聊。',
+    activateBody: '安装 lark-cli、初始化应用凭证并登录，让 DSH 读取你本来就能看到的群聊。',
     connect: '连接',
     install: '安装 CLI',
-    configure: '创建飞书应用',
+    configure: '初始化',
     login: '登录',
     check: '检查',
     retry: '重试',
     failed: '上一次操作失败',
     connected: '已登录',
     connectedAs: '已登录：{who}',
-    unconfigured: '尚未创建飞书应用',
-    unconfiguredHint: '创建应用会在浏览器打开飞书页面；本插件申请的只读权限不需要管理员审批。',
+    unconfigured: '尚未初始化',
+    unconfiguredHint: '初始化会在浏览器打开飞书页面配置应用凭证，默认新建一个应用；想复用已有应用，先执行 lark-cli config init --app-id <id> --app-secret-stdin，这一步会自动跳过。',
     signedOut: '尚未登录',
     signedOutHint: '登录会在浏览器打开飞书页面，并以你本人身份授权。',
     unavailable: 'lark-cli 未安装',
@@ -576,7 +576,7 @@ const tools = [
   {
     name: 'feishu_setup',
     description:
-      'Set up the Feishu CLI when the Plugins page is not available: report the current state, download lark-cli, create the Feishu app, and sign in. A browser step returns an authorization URL to show the user; call the same action again after they finish it.',
+      'Set up the Feishu CLI when the Plugins page is not available: report the current state, download lark-cli, initialize app credentials, and sign in. A browser step returns an authorization URL to show the user; call the same action again after they finish it.',
     parameters: {
       type: 'object',
       properties: {
@@ -584,7 +584,7 @@ const tools = [
           type: 'string',
           enum: ['status', 'install', 'configure', 'login'],
           description:
-            'status reports what is ready; install downloads lark-cli; configure creates the Feishu app and returns a URL; login authorizes the account and returns a URL or the outcome of the URL it returned before.',
+            'status reports what is ready; install downloads lark-cli; configure initializes app credentials and returns a URL; login authorizes the account and returns a URL or the outcome of the URL it returned before.',
         },
       },
       required: ['action'],
@@ -602,14 +602,14 @@ const tools = [
       if (args.action === 'status') {
         const state = await authState(exec.signal);
         if (state.state === 'not-installed') return 'lark-cli is not installed yet. Use action=install.';
-        if (state.state === 'not-configured') return 'lark-cli is installed but no Feishu app is configured yet. Use action=configure.';
+        if (state.state === 'not-configured') return 'lark-cli is installed but its app credentials are not initialized yet. Use action=configure.';
         if (state.state === 'signed-in') return `Signed in to Feishu${state.who === undefined ? '' : ` as ${state.who}`}. feishu_chats, feishu_messages, and feishu_message_search are ready.`;
-        if (state.state === 'signed-out') return 'lark-cli is installed and the Feishu app is configured, but nobody is signed in. Use action=login.';
+        if (state.state === 'signed-out') return 'lark-cli is installed and its app credentials are initialized, but nobody is signed in. Use action=login.';
         return `Could not read the Feishu account state: ${state.detail ?? 'unknown error'}`;
       }
 
       const kind = args.action === 'configure' ? 'configure' : 'login';
-      const label = kind === 'configure' ? 'Feishu app setup' : 'Feishu sign-in';
+      const label = kind === 'configure' ? 'Feishu initialization' : 'Feishu sign-in';
       const step = browserSteps[kind];
 
       if (step !== undefined) {
@@ -621,7 +621,7 @@ const tools = [
           if (step.exitCode === 0) {
             const state = await authState(exec.signal);
             return kind === 'configure'
-              ? 'The Feishu app is configured. Next: action=login to authorize your account.'
+              ? 'App credentials are initialized. Next: action=login to authorize your account.'
               : `Signed in${state.who === undefined ? '' : ` as ${state.who}`}. feishu_chats, feishu_messages, and feishu_message_search are ready.`;
           }
           return `${label} failed (exit ${step.exitCode}).\n${excerpt(step.output, 1500)}`;
@@ -637,7 +637,7 @@ const tools = [
       if (kind === 'login') {
         const state = await authState(exec.signal);
         if (state.state === 'signed-in') return `Already signed in${state.who === undefined ? '' : ` as ${state.who}`}.`;
-        if (state.state === 'not-configured') return 'No Feishu app is configured yet. Use action=configure first.';
+        if (state.state === 'not-configured') return 'App credentials are not initialized yet. Use action=configure first.';
       }
 
       const argv = kind === 'configure'
@@ -651,7 +651,7 @@ const tools = [
         browserSteps[kind] = undefined;
         if (started.exitCode === 0) {
           return kind === 'configure'
-            ? 'The Feishu app is configured. Next: action=login to authorize your account.'
+            ? 'App credentials are initialized. Next: action=login to authorize your account.'
             : 'Signed in. feishu_chats, feishu_messages, and feishu_message_search are ready.';
         }
         return `${label} failed (exit ${started.exitCode}).\n${excerpt(started.output, 1500)}`;
@@ -858,7 +858,8 @@ export function apply(ctx) {
     if (kind === 'configure') {
       requireInstalled();
       control.stage('configuring');
-      const result = await control.run('configure', ['config', 'init', '--new', '--json'], signal, {
+      // `config init` has no --json flag: passing one exits 2 with invalid_argument.
+      const result = await control.run('configure', ['config', 'init', '--new'], signal, {
         awaitsUser: true,
         onLine: (_stream, line) => offerLink(control, line),
       });
@@ -881,7 +882,7 @@ export function apply(ctx) {
       const state = interpret(before);
       if (state.state === 'unconfigured') {
         control.publish(state);
-        throw new Error('No Feishu app is configured yet: press "Create Feishu app" first.');
+        throw new Error('App credentials are not initialized yet: press "Initialize" first.');
       }
       control.stage('signingIn');
       const result = await control.run(
