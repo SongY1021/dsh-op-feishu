@@ -690,6 +690,149 @@ const tools = [
     },
   },
   {
+    name: 'feishu_app_list',
+    description:
+      'List the Feishu apps lark-cli has configured on this machine, marking the active one and whether each has a signed-in user. Use it before feishu_app_use to learn the exact app name.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 120_000,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const stdout = await runCli(['profile', 'list'], { signal: exec.signal, timeoutMs: 60_000 });
+      const apps = parseJson(stdout);
+      if (!Array.isArray(apps)) return `Could not read the app list:\n${excerpt(stdout, 1200)}`;
+      if (apps.length === 0) {
+        return 'No Feishu app is configured yet. Initialize one with feishu_setup action=configure, or add an existing app with feishu_app_add.';
+      }
+
+      const active = apps.find((app) => app.active === true) ?? apps.find((app) => app.effective === true);
+      const state = await authState(exec.signal);
+      const signedIn = state.state === 'signed-in'
+        ? `signed in${state.who === undefined ? '' : ` as ${state.who}`}`
+        : state.state === 'not-configured'
+          ? 'not initialized'
+          : 'no user signed in';
+
+      const rows = apps.map((app) => {
+        const marks = [app.active === true ? 'active' : undefined, app.brand].filter(Boolean).join(', ');
+        const user = typeof app.user === 'string' && app.user !== '' ? ` user=${app.user}` : '';
+        const token = typeof app.tokenStatus === 'string' && app.tokenStatus !== '' ? ` token=${app.tokenStatus}` : '';
+        return `- ${app.name ?? app.appId}  (${app.appId}${marks === '' ? '' : `, ${marks}`})${user}${token}`;
+      });
+
+      return [
+        `${apps.length} app(s); active: ${active?.name ?? active?.appId ?? 'none'}`,
+        rows.join('\n'),
+        `Active app sign-in: ${signedIn}.`,
+        'Switch with feishu_app_use.',
+      ].join('\n');
+    },
+  },
+  {
+    name: 'feishu_app_use',
+    description:
+      'Switch lark-cli to another configured Feishu app. The change is machine-wide, so later calls and the Plugins page account use the new app. Passing "-" toggles back to the previous app.',
+    parameters: {
+      type: 'object',
+      properties: {
+        app: {
+          type: 'string',
+          description: 'Profile name or app ID from feishu_app_list, or "-" to toggle back to the previous app.',
+        },
+      },
+      required: ['app'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 120_000,
+    async execute(args, exec) {
+      const target = args.app.trim();
+      if (target === '') throw new Error('feishu_app_use: app is empty.');
+      await runCli(['profile', 'use', target], { signal: exec.signal, timeoutMs: 60_000 });
+
+      const state = await authState(exec.signal);
+      const status = state.state === 'not-configured'
+        ? 'This app has no user signed in yet: call feishu_setup action=login.'
+        : state.state === 'signed-in'
+          ? `Signed in${state.who === undefined ? '' : ` as ${state.who}`}.`
+          : 'No user signed in for this app yet: call feishu_setup action=login.';
+      return `Switched to ${target}.\n${status}`;
+    },
+  },
+  {
+    name: 'feishu_app_add',
+    description:
+      'Add an existing Feishu app by App ID and App Secret, which is how you reuse a company-issued app instead of creating one. Both values are stored by lark-cli in ~/.lark-cli/config.json. The result is added as its own profile, so the current app keeps its sign-in. Use app_secret_env instead of app_secret to keep the secret out of the conversation log.',
+    parameters: {
+      type: 'object',
+      properties: {
+        app_id: { type: 'string', description: 'App ID from the Feishu developer console, such as cli_xxxxxxxx.' },
+        name: {
+          type: 'string',
+          description: 'Profile name to store it under. Defaults to the app ID, which is what lark-cli itself uses.',
+        },
+        app_secret: {
+          type: 'string',
+          description: 'App Secret. It is recorded in this conversation; prefer app_secret_env when the secret is sensitive.',
+        },
+        app_secret_env: {
+          type: 'string',
+          description: 'Name of an environment variable that holds the App Secret. Takes precedence over app_secret and keeps the value out of the log.',
+        },
+        brand: {
+          type: 'string',
+          enum: ['feishu', 'lark'],
+          description: 'Which platform the app belongs to. Defaults to feishu.',
+        },
+        use: {
+          type: 'boolean',
+          description: 'Switch to the new app right away. Defaults to false, which leaves the current app active.',
+        },
+      },
+      required: ['app_id'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 120_000,
+    async execute(args, exec) {
+      const appId = args.app_id.trim();
+      if (appId === '') throw new Error('feishu_app_add: app_id is empty.');
+      if (!/^cli_[A-Za-z0-9]+$/.test(appId)) {
+        throw new Error(`feishu_app_add: "${appId}" does not look like a Feishu App ID (expected cli_...).`);
+      }
+
+      const envName = typeof args.app_secret_env === 'string' ? args.app_secret_env.trim() : '';
+      const inline = typeof args.app_secret === 'string' ? args.app_secret : '';
+      const secret = envName !== '' ? (process.env[envName] ?? '') : inline;
+      if (secret === '') {
+        throw new Error(
+          envName !== ''
+            ? `feishu_app_add: environment variable ${envName} is empty or not set.`
+            : 'feishu_app_add: give app_secret, or app_secret_env naming an environment variable that holds it.',
+        );
+      }
+
+      const name = typeof args.name === 'string' && args.name.trim() !== '' ? args.name.trim() : appId;
+      const argv = ['profile', 'add', '--name', name, '--app-id', appId, '--app-secret-stdin'];
+      if (args.brand === 'lark') argv.push('--brand', 'lark');
+      if (args.use === true) argv.push('--use');
+      await runCli(argv, { signal: exec.signal, timeoutMs: 60_000, input: secret });
+
+      const where = envName !== '' ? `the value of ${envName}` : 'the secret you passed';
+      return [
+        `Added app ${appId} as profile "${name}" using ${where}.`,
+        args.use === true
+          ? 'It is now the active app. Next: feishu_setup action=login to authorize your account for it.'
+          : 'The active app is unchanged. Switch with feishu_app_use, then sign in with feishu_setup action=login.',
+      ].join('\n');
+    },
+  },
+  {
     name: 'feishu_doc_write',
     description:
       'Write Markdown into Feishu: create a new document, or append to an existing one. Every call asks the user to confirm before anything is written.',
@@ -794,8 +937,10 @@ const tools = [
 export const inject = ['tools'];
 export const name = 'dsh-op-feishu';
 
-/** Tools that change something in Feishu; each call is confirmed by the user before dispatch. */
-const WRITE_TOOLS = new Set(['feishu_doc_write', 'feishu_base_append', 'feishu_task_create']);
+/** Tools that change something; each call is confirmed by the user before dispatch. */
+const WRITE_TOOLS = new Set([
+  'feishu_doc_write', 'feishu_base_append', 'feishu_task_create', 'feishu_app_use', 'feishu_app_add',
+]);
 
 /**
  * Describes the pending write in both the model-facing and the display language, so the
@@ -803,6 +948,27 @@ const WRITE_TOOLS = new Set(['feishu_doc_write', 'feishu_base_append', 'feishu_t
  */
 function describeWrite(name, args) {
   const value = args !== null && typeof args === 'object' ? args : {};
+  if (name === 'feishu_app_use') {
+    const target = typeof value.app === 'string' && value.app !== '' ? value.app : 'another app';
+    return {
+      en: target === '-'
+        ? 'Switch lark-cli back to the previously active Feishu app. Every later call uses that app.'
+        : `Switch lark-cli to the Feishu app "${target}". Every later call, including the Plugins page account, uses that app.`,
+      zh: target === '-'
+        ? '将把 lark-cli 切回上一个飞书应用，之后所有调用都使用它。'
+        : `将把 lark-cli 切换到飞书应用「${target}」，之后所有调用（包括插件页的账号）都使用它。`,
+    };
+  }
+  if (name === 'feishu_app_add') {
+    const appId = typeof value.app_id === 'string' && value.app_id !== '' ? value.app_id : 'unknown app';
+    const profile = typeof value.name === 'string' && value.name !== '' ? value.name : appId;
+    const usingEnv = typeof value.app_secret_env === 'string' && value.app_secret_env !== '';
+    const switches = value.use === true;
+    return {
+      en: `Add the Feishu app ${appId} as profile "${profile}" using ${usingEnv ? `the secret in environment variable ${value.app_secret_env}` : 'the App Secret you passed'}${switches ? ', and switch to it' : ''}.`,
+      zh: `将把飞书应用 ${appId} 添加为配置「${profile}」，密钥取自${usingEnv ? `环境变量 ${value.app_secret_env}` : '你提供的 App Secret'}${switches ? '，并切换过去' : ''}。`,
+    };
+  }
   if (name === 'feishu_doc_write') {
     const body = typeof value.markdown === 'string' ? value.markdown : '';
     const title = typeof value.title === 'string' && value.title !== '' ? value.title : 'untitled';

@@ -66,6 +66,7 @@ Read-only, no confirmation needed:
 | `feishu_messages` | Read one group in chronological order as compact Markdown, with sender and time |
 | `feishu_message_search` | Search messages across groups by keyword and time range |
 | `feishu_setup` | Install, configure, and sign in when the Plugins page has no account panel |
+| `feishu_app_list` | List the configured apps, the active one, and whether it has a signed-in user |
 
 Writes, each confirmed by the user before it runs:
 
@@ -74,6 +75,8 @@ Writes, each confirmed by the user before it runs:
 | `feishu_doc_write` | Create a Feishu document from Markdown, or append Markdown to one |
 | `feishu_base_append` | Append rows to a Base table, such as one row per timeline event |
 | `feishu_task_create` | Create a task per follow-up, with an optional assignee and due date |
+| `feishu_app_use` | Switch lark-cli, and therefore this plugin, to another configured app |
+| `feishu_app_add` | Add an existing app by App ID and secret, so a company-issued app can be reused |
 
 Every write call goes through the platform approval flow first: the prompt names the exact
 target and size, such as *create a document titled "…" with 1 842 characters in your own space*.
@@ -107,7 +110,10 @@ instead of running them silently.
 
 `lark-cli` keeps every configured app in `~/.lark-cli/config.json` (an `apps` array) with that app's own
 sign-in state, so several can coexist and switching costs no re-authorization. The plugin runs whatever app
-is active and never passes `--profile`, so a switch in the terminal applies to it on the next check.
+is active and never passes `--profile`, so a switch applies on the next check whether it came from a tool or
+from the terminal.
+
+Ask the agent to *list my Feishu apps* and *switch to the work app*, or do it directly:
 
 ```bash
 exe="$HOME/.dsh-feishu-cli/bin/lark-cli"     # Windows: %USERPROFILE%\.dsh-feishu-cli\bin\lark-cli.exe
