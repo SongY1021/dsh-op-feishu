@@ -33,11 +33,15 @@ then enable **Feishu CLI** on the Plugins page.
 Where the profile provides the CLI account panel, everything runs from this plugin's row in
 **Settings > Plugins > Feishu CLI**:
 
-1. The first check downloads `lark-cli` for the current platform into `~/.dsh-feishu-cli` and verifies the
-   vendor's published SHA-256 checksum.
+1. **Install CLI** downloads `lark-cli` for the current platform into `~/.dsh-feishu-cli` and verifies the
+   vendor's published SHA-256 checksum. It is a one-time step of a few minutes; the page stays on
+   *installing* until it finishes, and only one account action runs at a time, so wait for it instead of
+   clicking again.
 2. **Create Feishu app** opens a Feishu page in the browser. Device authorization needs no callback URL and no
    public endpoint.
 3. **Sign in** authorizes the scopes as your own account.
+
+The check the page runs on its own never downloads anything: it only reports which of these steps is next.
 
 On a DSH release without that panel, the `feishu_setup` tool does the same work: `action: status` reports what is
 missing, `install` downloads the CLI, `configure` and `login` each return a Feishu URL to open, and the same

@@ -247,7 +247,7 @@ function parseJson(text) {
 async function runCli(args, { signal, timeoutMs } = {}) {
   if (!existsSync(EXECUTABLE)) {
     throw new Error(
-      'lark-cli is not installed yet. Open Settings > Plugins, find Feishu CLI, and click its check button to install it.',
+      'lark-cli is not installed yet. Open Settings > Plugins, find Feishu CLI, and click "Install CLI" on its account.',
     );
   }
   const result = await execCapture([EXECUTABLE, ...args], { signal, timeoutMs });
@@ -350,6 +350,9 @@ const ACCOUNT = {
   ready: (who) => ({ state: 'ready', who }),
 };
 
+/** The last failure the CLI-account runtime swallowed, shown on the account so it is diagnosable. */
+let lastFailure;
+
 const dictionaries = {
   en: {
     title: 'Feishu account',
@@ -357,10 +360,12 @@ const dictionaries = {
     activateTitle: 'Feishu CLI',
     activateBody: 'Installs lark-cli, creates the Feishu app, and signs you in so DSH can read the group chats you can already see.',
     connect: 'Connect',
+    install: 'Install CLI',
     configure: 'Create Feishu app',
     login: 'Sign in',
     check: 'Check',
     retry: 'Retry',
+    failed: 'The last attempt failed',
     connected: 'Signed in',
     connectedAs: 'Signed in as {who}',
     unconfigured: 'Feishu app not created yet',
@@ -368,7 +373,7 @@ const dictionaries = {
     signedOut: 'Not signed in',
     signedOutHint: 'Signing in opens a Feishu page in your browser and authorizes the scopes as your own account.',
     unavailable: 'lark-cli not installed',
-    unavailableHint: 'Run the check again to retry the download of lark-cli.',
+    unavailableHint: 'Install downloads lark-cli for this platform (about 50 MB) and verifies its published checksum. It takes a few minutes, so leave the page on this account until it finishes.',
     unchecked: 'Not checked yet',
   },
   zh: {
@@ -377,10 +382,12 @@ const dictionaries = {
     activateTitle: '飞书 CLI',
     activateBody: '安装 lark-cli、创建飞书应用并登录，让 DSH 读取你本来就能看到的群聊。',
     connect: '连接',
+    install: '安装 CLI',
     configure: '创建飞书应用',
     login: '登录',
     check: '检查',
     retry: '重试',
+    failed: '上一次操作失败',
     connected: '已登录',
     connectedAs: '已登录：{who}',
     unconfigured: '尚未创建飞书应用',
@@ -388,7 +395,7 @@ const dictionaries = {
     signedOut: '尚未登录',
     signedOutHint: '登录会在浏览器打开飞书页面，并以你本人身份授权。',
     unavailable: 'lark-cli 未安装',
-    unavailableHint: '再次执行检查可以重试下载 lark-cli。',
+    unavailableHint: '「安装 CLI」会下载当前平台的 lark-cli（约 50 MB）并校验官方 SHA-256，需要几分钟，期间请不要关闭这个页面。',
     unchecked: '尚未检查',
   },
 };
@@ -615,6 +622,72 @@ export const inject = ['tools'];
 export const name = 'dsh-op-feishu';
 
 export function apply(ctx) {
+  /** Maps one `auth status --json` payload to the account the page shows. */
+  const interpret = (stdout) => {
+    const parsed = parseJson(stdout);
+    if (parsed?.ok === true) {
+      const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
+      return ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : 'Feishu account');
+    }
+    if (parsed?.ok === false) {
+      return parsed.error?.subtype === 'not_configured' ? ACCOUNT.unconfigured : ACCOUNT.signedOut;
+    }
+    return ACCOUNT.signedOut;
+  };
+
+  const requireInstalled = () => {
+    if (existsSync(EXECUTABLE)) return;
+    throw new Error(`lark-cli is not installed yet: press "Install CLI" on this account, or run feishu_setup with action=install. Missing: ${EXECUTABLE}`);
+  };
+
+  /** Carries out one account operation; the caller records a failure so the page can show it. */
+  const runOperation = async (kind, control, signal) => {
+    if (kind === 'install') {
+      if (!existsSync(EXECUTABLE)) {
+        control.stage('installing');
+        await installCli(signal);
+      }
+      const result = await control.run('status', ['auth', 'status', '--json'], signal);
+      control.publish(interpret(result.stdout));
+      return;
+    }
+
+    if (kind === 'status') {
+      requireInstalled();
+      const result = await control.run('status', ['auth', 'status', '--json'], signal);
+      control.publish(interpret(result.stdout));
+      return;
+    }
+
+    if (kind === 'configure') {
+      requireInstalled();
+      control.stage('configuring');
+      await control.run('configure', ['config', 'init', '--new'], signal, {
+        awaitsUser: true,
+        onLine: (_stream, line) => offerLink(control, line),
+      });
+      control.publish(ACCOUNT.signedOut);
+      return;
+    }
+
+    if (kind === 'login') {
+      requireInstalled();
+      control.stage('signingIn');
+      const result = await control.run(
+        'login',
+        ['auth', 'login', '--domain', LOGIN_DOMAINS, '--json'],
+        signal,
+        { awaitsUser: true, onLine: (_stream, line) => offerLink(control, line) },
+      );
+      const parsed = parseJson(result.stdout);
+      const who = parsed?.data?.user_name ?? parsed?.data?.name ?? parsed?.data?.user?.name;
+      control.publish(who === undefined ? ACCOUNT.ready('Feishu account') : ACCOUNT.ready(who));
+      return;
+    }
+
+    throw new Error(`dsh-op-feishu: unknown operation ${String(kind)}`);
+  };
+
   const registration = {
     name: 'feishu',
     packageName: 'dsh-op-feishu',
@@ -627,8 +700,11 @@ export function apply(ctx) {
       phase: 'installing',
       unprepared: ACCOUNT.unavailable,
       ready: () => existsSync(EXECUTABLE),
-      run: async (signal) => {
-        await installCli(signal);
+      // A check runs on its own when the page opens, so it must stay instant: the download is the
+      // explicit `install` operation. Throwing here leaves the account `unprepared`, which is what
+      // shows the install button.
+      run: async () => {
+        throw new Error('lark-cli is not installed yet: press "Install CLI" on this account.');
       },
     },
     account: ACCOUNT.unchecked,
@@ -636,51 +712,19 @@ export function apply(ctx) {
     cancellable: ['installing', 'configuring', 'signingIn'],
     authorizationHosts: AUTHORIZATION_HOSTS,
     async perform(kind, control, signal) {
-      if (kind === 'status') {
-        const result = await control.run('status', ['auth', 'status', '--json'], signal);
-        const parsed = parseJson(result.stdout);
-        if (parsed?.ok === false) {
-          const subtype = parsed.error?.subtype;
-          control.publish(subtype === 'not_configured' ? ACCOUNT.unconfigured : ACCOUNT.signedOut);
-          return;
-        }
-        if (parsed?.ok === true) {
-          const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
-          control.publish(ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : 'Feishu account'));
-          return;
-        }
-        control.publish(ACCOUNT.signedOut);
-        return;
+      try {
+        await runOperation(kind, control, signal);
+        lastFailure = undefined;
+      } catch (error) {
+        // The runtime reports only "failed" to the page; keep the reason where present() can read it.
+        lastFailure = excerpt(String(error?.message ?? error), 500);
+        ctx.logger?.error?.('dsh-op-feishu: %s operation failed: %s', kind, lastFailure);
+        throw error;
       }
-
-      if (kind === 'configure') {
-        control.stage('configuring');
-        await control.run('configure', ['config', 'init', '--new'], signal, {
-          awaitsUser: true,
-          onLine: (_stream, line) => offerLink(control, line),
-        });
-        control.publish(ACCOUNT.signedOut);
-        return;
-      }
-
-      if (kind === 'login') {
-        control.stage('signingIn');
-        const result = await control.run(
-          'login',
-          ['auth', 'login', '--domain', LOGIN_DOMAINS, '--json'],
-          signal,
-          { awaitsUser: true, onLine: (_stream, line) => offerLink(control, line) },
-        );
-        const parsed = parseJson(result.stdout);
-        const who = parsed?.data?.user_name ?? parsed?.data?.name ?? parsed?.data?.user?.name;
-        control.publish(ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : 'Feishu account'));
-        return;
-      }
-
-      throw new Error(`dsh-op-feishu: unknown operation ${String(kind)}`);
     },
     dictionaries,
     operations: (text) => [
+      { kind: 'install' },
       { kind: 'status' },
       { kind: 'configure' },
       { kind: 'login' },
@@ -697,43 +741,49 @@ export function apply(ctx) {
     present: (view, text) => {
       const account = view.account ?? ACCOUNT.unchecked;
       const start = (operation) => ({ kind: 'start', operation });
+      const notes = [];
+      if (typeof account.detail === 'string' && account.detail !== '') notes.push({ text: account.detail });
+      if (lastFailure !== undefined) notes.push({ text: lastFailure });
+      const display = (() => {
       switch (account.state) {
         case 'ready':
           return {
             phase: 'connected',
             status: text('connectedAs', { who: account.who ?? '' }),
             buttons: [{ label: text('check'), command: start('status'), variant: 'ghost' }],
-            notes: [],
+            notes,
           };
         case 'unconfigured':
           return {
             phase: 'disconnected',
             status: text('unconfigured'),
             buttons: [{ label: text('configure'), command: start('configure'), variant: 'primary' }],
-            notes: [{ text: text('unconfiguredHint') }],
+            notes: [{ text: text('unconfiguredHint') }, ...notes],
           };
         case 'signedOut':
           return {
             phase: 'disconnected',
             status: text('signedOut'),
             buttons: [{ label: text('login'), command: start('login'), variant: 'primary' }],
-            notes: [{ text: text('signedOutHint') }],
+            notes: [{ text: text('signedOutHint') }, ...notes],
           };
         case 'unavailable':
           return {
             phase: 'unavailable',
             status: text('unavailable'),
-            buttons: [{ label: text('retry'), command: start('status'), variant: 'primary' }],
-            notes: [{ text: text('unavailableHint') }],
+            buttons: [{ label: text('install'), command: start('install'), variant: 'primary' }],
+            notes: [{ text: text('unavailableHint') }, ...notes],
           };
         default:
           return {
             phase: 'disconnected',
             status: text('unchecked'),
             buttons: [{ label: text('connect'), command: start('status'), variant: 'primary' }],
-            notes: [],
+            notes,
           };
       }
+      })();
+      return lastFailure === undefined ? display : { ...display, failure: { text: text('failed') } };
     },
   };
 
