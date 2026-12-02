@@ -292,19 +292,47 @@ function cliError(result) {
   return parseCliJson(result)?.error;
 }
 
+/**
+ * Maps `lark-cli auth status --json` to one account state.
+ *
+ * The payload has two shapes: a configured CLI answers with `identities`, while an
+ * unconfigured one answers `{ ok: false, error }`. A ready bot identity alone is not a
+ * sign-in, because these tools read with the user's own identity.
+ */
+function readStatus(result) {
+  const parsed = parseCliJson(result);
+  const error = parsed?.error;
+  if (error !== undefined) {
+    return error.subtype === 'not_configured'
+      ? { state: 'not-configured', detail: error.hint ?? error.message }
+      : { state: 'signed-out', detail: error.hint ?? error.message };
+  }
+
+  const identities = parsed?.identities;
+  if (identities !== undefined) {
+    const user = identities.user;
+    const ready = user?.status === 'ready' || user?.available === true;
+    if (ready) {
+      const who = user.name ?? user.user_name ?? user.userName ?? user.open_id;
+      return { state: 'signed-in', who: typeof who === 'string' && who !== '' ? who : undefined };
+    }
+    return {
+      state: 'signed-out',
+      detail: user?.message ?? parsed?.note ?? 'No user identity: run lark-cli auth login.',
+    };
+  }
+
+  // Neither shape: fall back to the exit code, which is 3 for "not configured".
+  return result?.exitCode === 3
+    ? { state: 'not-configured', detail: excerpt(result.stderr || result.stdout, 400) }
+    : { state: 'unknown', detail: excerpt(result.stdout + result.stderr, 400) };
+}
+
 /** Parses `lark-cli auth status --json` into a small state. */
 async function authState(signal) {
   if (!existsSync(EXECUTABLE)) return { state: 'not-installed' };
   const result = await execCapture([EXECUTABLE, 'auth', 'status', '--json'], { signal, timeoutMs: 60_000 });
-  const parsed = parseCliJson(result);
-  if (parsed?.ok === true) {
-    const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
-    return { state: 'signed-in', who: typeof who === 'string' ? who : undefined };
-  }
-  if (parsed?.ok === false) {
-    return { state: parsed.error?.subtype === 'not_configured' ? 'not-configured' : 'signed-out', detail: parsed.error?.message };
-  }
-  return { state: result.exitCode === 3 ? 'not-configured' : 'unknown', detail: excerpt(result.stdout + result.stderr, 600) };
+  return readStatus(result);
 }
 
 /**
@@ -812,16 +840,10 @@ function describeWrite(name, args) {
 export function apply(ctx) {
   /** Maps one `auth status --json` result to the account the page shows. */
   const interpret = (result) => {
-    const parsed = parseCliJson(result);
-    if (parsed?.ok === true) {
-      const who = parsed.data?.user_name ?? parsed.data?.name ?? parsed.data?.user?.name ?? parsed.data?.open_id;
-      return ACCOUNT.ready(typeof who === 'string' && who !== '' ? who : undefined);
-    }
-    if (parsed?.ok === false) {
-      return parsed.error?.subtype === 'not_configured' ? ACCOUNT.unconfigured : ACCOUNT.signedOut;
-    }
-    // No payload at all: report what the exit code says instead of guessing a signed-out account.
-    return result?.exitCode === 3 ? ACCOUNT.unconfigured : ACCOUNT.signedOut;
+    const state = readStatus(result);
+    if (state.state === 'signed-in') return ACCOUNT.ready(state.who);
+    if (state.state === 'not-configured') return ACCOUNT.unconfigured;
+    return { ...ACCOUNT.signedOut, detail: state.detail };
   };
 
   /** Turns a failed command into the reason the page shows, using the CLI's own error text. */

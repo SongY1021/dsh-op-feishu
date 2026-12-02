@@ -103,6 +103,25 @@ instead of running them silently.
 | `DSH_FEISHU_CLI_DIR` | `~/.dsh-feishu-cli` | Where the binary lives |
 | `DSH_FEISHU_SCOPES` | `im,docs,drive,wiki,contact` | Scopes requested when signing in |
 
+## Switching apps
+
+`lark-cli` keeps every configured app in `~/.lark-cli/config.json` (an `apps` array) with that app's own
+sign-in state, so several can coexist and switching costs no re-authorization. The plugin runs whatever app
+is active and never passes `--profile`, so a switch in the terminal applies to it on the next check.
+
+```bash
+exe="$HOME/.dsh-feishu-cli/bin/lark-cli"     # Windows: %USERPROFILE%\.dsh-feishu-cli\bin\lark-cli.exe
+
+# add a second app and switch to it
+echo "SECRET" | & $exe profile add --name work --app-id cli_xxxxxxxx --app-secret-stdin --use
+
+$exe profile list        # which apps exist, which is active
+$exe profile use work    # switch
+$exe profile use -       # toggle back to the previous one
+```
+
+To overwrite the current app instead of adding one, run `config init --app-id <id> --app-secret-stdin`.
+
 ## License
 
 MIT
