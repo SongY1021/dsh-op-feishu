@@ -52,6 +52,8 @@ keeps its configuration in `~/.lark-cli`, which this plugin deliberately does no
 
 ## Tools
 
+Read-only, no confirmation needed:
+
 | Tool | Purpose |
 |---|---|
 | `feishu_chats` | Resolve a group name to its `chat_id`, or list the groups you are in |
@@ -59,7 +61,18 @@ keeps its configuration in `~/.lark-cli`, which this plugin deliberately does no
 | `feishu_message_search` | Search messages across groups by keyword and time range |
 | `feishu_setup` | Install, configure, and sign in when the Plugins page has no account panel |
 
-All four are read-only. Nothing is sent, edited, or deleted.
+Writes, each confirmed by the user before it runs:
+
+| Tool | Purpose |
+|---|---|
+| `feishu_doc_write` | Create a Feishu document from Markdown, or append Markdown to one |
+| `feishu_base_append` | Append rows to a Base table, such as one row per timeline event |
+| `feishu_task_create` | Create a task per follow-up, with an optional assignee and due date |
+
+Every write call goes through the platform approval flow first: the prompt names the exact
+target and size, such as *create a document titled "…" with 1 842 characters in your own space*.
+Denying it cancels the call, and a deployment without an approval answerer denies writes
+instead of running them silently.
 
 ## Limitations
 

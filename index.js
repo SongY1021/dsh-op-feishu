@@ -43,9 +43,9 @@ const AUTHORIZATION_HOSTS = ['feishu.cn', 'larksuite.com', 'larkoffice.com'];
 
 /* ------------------------------------------------------------- child procs */
 
-function execCapture(argv, { signal, timeoutMs = 120_000, cwd } = {}) {
+function execCapture(argv, { signal, timeoutMs = 120_000, cwd, input } = {}) {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       argv[0],
       argv.slice(1),
       {
@@ -61,6 +61,9 @@ function execCapture(argv, { signal, timeoutMs = 120_000, cwd } = {}) {
         resolve({ exitCode, stdout: stdout ?? '', stderr: stderr ?? '', error });
       },
     );
+    // Always close stdin: `--content -` reads it, and a command that ignores it must not wait.
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(input ?? '');
   });
 }
 
@@ -244,13 +247,13 @@ function parseJson(text) {
 }
 
 /** Runs lark-cli outside the CLI-account executor, for tool calls. */
-async function runCli(args, { signal, timeoutMs } = {}) {
+async function runCli(args, { signal, timeoutMs, input } = {}) {
   if (!existsSync(EXECUTABLE)) {
     throw new Error(
       'lark-cli is not installed yet. Open Settings > Plugins, find Feishu CLI, and click "Install CLI" on its account.',
     );
   }
-  const result = await execCapture([EXECUTABLE, ...args], { signal, timeoutMs });
+  const result = await execCapture([EXECUTABLE, ...args], { signal, timeoutMs, input });
   if (result.exitCode !== 0) {
     const detail = parseJson(result.stdout);
     const hint = detail?.error?.hint ?? detail?.error?.message;
@@ -264,6 +267,12 @@ async function runCli(args, { signal, timeoutMs } = {}) {
 function excerpt(text, limit = 4000) {
   const trimmed = text.trim();
   return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit)}\n…[truncated]`;
+}
+
+/** The first https link in CLI output, which is how a created document comes back. */
+function firstUrl(text) {
+  const match = /https:\/\/[^\s"'<>)\]]+/.exec(text);
+  return match === null ? undefined : match[0];
 }
 
 /* --------------------------------------------------------- setup without UI */
@@ -614,12 +623,153 @@ const tools = [
         : `Open ${started.url} in a browser to complete ${label}, then call action=${kind} again.`;
     },
   },
+  {
+    name: 'feishu_doc_write',
+    description:
+      'Write Markdown into Feishu: create a new document, or append to an existing one. Every call asks the user to confirm before anything is written.',
+    parameters: {
+      type: 'object',
+      properties: {
+        markdown: { type: 'string', description: 'Document body as Markdown, such as a finished event timeline.' },
+        title: { type: 'string', description: 'Title for a new document. Ignored when appending.' },
+        document: {
+          type: 'string',
+          description: 'Existing document URL or token to append to. Omit to create a new document in the user\'s own space.',
+        },
+      },
+      required: ['markdown'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 180_000,
+    async execute(args, exec) {
+      const document = typeof args.document === 'string' ? args.document.trim() : '';
+      if (document !== '') {
+        const stdout = await runCli(
+          ['docs', '+update', '--doc', document, '--command', 'append', '--doc-format', 'markdown', '--content', '-'],
+          { signal: exec.signal, timeoutMs: 170_000, input: args.markdown },
+        );
+        const url = firstUrl(stdout);
+        return `Appended ${args.markdown.length} characters to ${url ?? document}.`;
+      }
+
+      const argv = ['docs', '+create', '--doc-format', 'markdown', '--content', '-'];
+      if (typeof args.title === 'string' && args.title.trim() !== '') argv.push('--title', args.title.trim());
+      const stdout = await runCli(argv, { signal: exec.signal, timeoutMs: 170_000, input: args.markdown });
+      const url = firstUrl(stdout);
+      return `Created a Feishu document${url === undefined ? '' : `: ${url}`}\n${url === undefined ? excerpt(stdout, 800) : ''}`.trim();
+    },
+  },
+  {
+    name: 'feishu_base_append',
+    description:
+      'Append rows to a Feishu Base table, such as one row per timeline event. Every call asks the user to confirm before anything is written.',
+    parameters: {
+      type: 'object',
+      properties: {
+        base_token: { type: 'string', description: 'Base token, from the Base URL after /base/.' },
+        table_id: { type: 'string', description: 'Table ID (tbl...) or table name.' },
+        records: {
+          type: 'array',
+          description: 'Rows to create, each mapping field name to value. At most 200 rows per call.',
+          items: { type: 'object' },
+        },
+      },
+      required: ['base_token', 'table_id', 'records'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 120_000,
+    async execute(args, exec) {
+      const records = args.records.filter((row) => row !== null && typeof row === 'object');
+      if (records.length === 0) throw new Error('feishu_base_append: records is empty, nothing to write.');
+      const stdout = await runCli(
+        ['base', '+record-batch-create', '--base-token', args.base_token, '--table-id', args.table_id,
+          '--json', JSON.stringify({ create_records: records.slice(0, 200) })],
+        { signal: exec.signal, timeoutMs: 110_000 },
+      );
+      const created = findRecords(parseJson(stdout), ['record_id', 'id']);
+      const count = created === undefined ? records.length : created.length;
+      return `Created ${count} record(s) in ${args.table_id}.\n${excerpt(stdout, 1500)}`;
+    },
+  },
+  {
+    name: 'feishu_task_create',
+    description:
+      'Create a Feishu task, such as one follow-up per timeline action item. Every call asks the user to confirm before anything is written.',
+    parameters: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: 'Task title.' },
+        description: { type: 'string', description: 'Task body, in plain text.' },
+        due: { type: 'string', description: 'Due date as YYYY-MM-DD, an ISO 8601 timestamp, or a relative form such as +2d.' },
+        assignee: { type: 'string', description: 'Assignee open_id (ou_...). Omit to keep the task unassigned.' },
+      },
+      required: ['summary'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => textResult(value) },
+    timeoutMs: 120_000,
+    async execute(args, exec) {
+      const argv = ['task', '+create', '--summary', args.summary];
+      if (typeof args.description === 'string' && args.description !== '') argv.push('--description', args.description);
+      if (typeof args.due === 'string' && args.due !== '') argv.push('--due', args.due);
+      if (typeof args.assignee === 'string' && args.assignee !== '') argv.push('--assignee', args.assignee);
+      const stdout = await runCli(argv, { signal: exec.signal, timeoutMs: 110_000 });
+      const created = findRecords(parseJson(stdout), ['task_id', 'guid']);
+      const id = created?.[0]?.task_id ?? created?.[0]?.guid ?? created?.[0]?.id;
+      return `Created task "${args.summary}"${typeof id === 'string' ? ` (${id})` : ''}.\n${excerpt(stdout, 1200)}`;
+    },
+  },
 ];
 
 /* --------------------------------------------------------------------- plugin */
 
 export const inject = ['tools'];
 export const name = 'dsh-op-feishu';
+
+/** Tools that change something in Feishu; each call is confirmed by the user before dispatch. */
+const WRITE_TOOLS = new Set(['feishu_doc_write', 'feishu_base_append', 'feishu_task_create']);
+
+/**
+ * Describes the pending write in both the model-facing and the display language, so the
+ * approval prompt names exactly what the user is about to create.
+ */
+function describeWrite(name, args) {
+  const value = args !== null && typeof args === 'object' ? args : {};
+  if (name === 'feishu_doc_write') {
+    const body = typeof value.markdown === 'string' ? value.markdown : '';
+    const title = typeof value.title === 'string' && value.title !== '' ? value.title : 'untitled';
+    const document = typeof value.document === 'string' && value.document !== '' ? value.document : '';
+    const lines = body === '' ? 0 : body.split('\n').length;
+    return document === ''
+      ? {
+        en: `Create a Feishu document titled "${title}" with ${String(body.length)} characters (${String(lines)} lines) in your own space.`,
+        zh: `将在你的飞书空间新建文档「${title}」，正文 ${String(body.length)} 字（${String(lines)} 行）。`,
+      }
+      : {
+        en: `Append ${String(body.length)} characters (${String(lines)} lines) to the Feishu document ${document}.`,
+        zh: `将向飞书文档 ${document} 末尾追加 ${String(body.length)} 字（${String(lines)} 行）。`,
+      };
+  }
+  if (name === 'feishu_base_append') {
+    const rows = Array.isArray(value.records) ? value.records.length : 0;
+    const table = typeof value.table_id === 'string' ? value.table_id : 'unknown table';
+    return {
+      en: `Create ${String(rows)} record(s) in the Feishu Base table ${table}.`,
+      zh: `将在飞书多维表格 ${table} 中新增 ${String(rows)} 条记录。`,
+    };
+  }
+  const summary = typeof value.summary === 'string' ? value.summary : 'untitled task';
+  const extra = [
+    typeof value.assignee === 'string' && value.assignee !== '' ? `assigned to ${value.assignee}` : '',
+    typeof value.due === 'string' && value.due !== '' ? `due ${value.due}` : '',
+  ].filter(Boolean).join(', ');
+  return {
+    en: `Create the Feishu task "${summary}"${extra === '' ? '' : ` (${extra})`}.`,
+    zh: `将新建飞书任务「${summary}」${extra === '' ? '' : `（${extra}）`}。`,
+  };
+}
 
 export function apply(ctx) {
   /** Maps one `auth status --json` payload to the account the page shows. */
@@ -790,6 +940,18 @@ export function apply(ctx) {
   // Profiles without `cliAccounts` keep `feishu_setup`, which does the same work from a tool call.
   ctx.inject(['cliAccounts'], (scope) => {
     scope.cliAccounts.register(registration);
+  });
+
+  // A write tool never runs unchecked: the platform approval flow asks the user first, and a
+  // deployment without approvals turns the decision into a denial instead of a silent write.
+  ctx.on('tools/pre-execute', (exec, next) => {
+    if (!WRITE_TOOLS.has(exec.name)) return next();
+    const described = describeWrite(exec.name, exec.arguments);
+    return Promise.resolve({
+      kind: 'ask',
+      reason: described.en,
+      displayReason: described,
+    });
   });
 
   for (const tool of tools) {
