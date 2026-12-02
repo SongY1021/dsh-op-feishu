@@ -314,9 +314,13 @@ async function authState(signal) {
  */
 const browserSteps = { configure: undefined, login: undefined };
 
+/** Every child a browser step started and has not exited, so unload can stop them. */
+const liveChildren = new Set();
+
 function startBrowserStep(argv) {
   const child = spawn(EXECUTABLE, argv, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const record = { child, url: undefined, output: '', exited: false, exitCode: null };
+  liveChildren.add(child);
   const absorb = (chunk) => {
     const text = String(chunk);
     record.output += text;
@@ -328,8 +332,27 @@ function startBrowserStep(argv) {
   child.on('exit', (code) => {
     record.exited = true;
     record.exitCode = code;
+    liveChildren.delete(child);
   });
   return record;
+}
+
+/**
+ * Stops every browser step still running and forgets its state.
+ *
+ * A `config init --new` or `auth login` waits in the browser for up to ten minutes, so without
+ * this a disabled or removed plugin would leave those children running on the machine.
+ */
+function stopBrowserSteps() {
+  const stopped = [];
+  for (const [kind, record] of Object.entries(browserSteps)) {
+    if (record === undefined) continue;
+    browserSteps[kind] = undefined;
+    if (!record.exited) stopped.push(kind);
+  }
+  for (const child of liveChildren) child.kill();
+  liveChildren.clear();
+  return stopped;
 }
 
 function waitFor(predicate, timeoutMs) {
@@ -1002,6 +1025,14 @@ export function apply(ctx) {
   for (const tool of tools) {
     ctx.tools.register(tool);
   }
+
+  // Disabling or removing the plugin must not leave a browser step running on the machine.
+  ctx.effect(() => () => {
+    const stopped = stopBrowserSteps();
+    if (stopped.length > 0) {
+      ctx.logger?.info?.('dsh-op-feishu: stopped browser step(s) %s', stopped.join(', '));
+    }
+  });
 }
 
 // Exported so the installer can be exercised without a running Harness.

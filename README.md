@@ -87,6 +87,8 @@ instead of running them silently.
 - The installer pins a CLI version. Changing `DSH_FEISHU_CLI_VERSION` only takes effect after the existing binary
   at `~/.dsh-feishu-cli/bin/lark-cli` is deleted, because the plugin only checks that it exists.
 - `lark-cli` supports named profiles; the plugin uses the machine's active profile and never switches it.
+- Disabling or removing the plugin stops any browser step it still has running, so no `lark-cli`
+  process is left behind waiting for a page you closed.
 - Downloads go through `curl` when available and through `fetch` otherwise. A network that allows neither leaves
   the plugin without a binary, and `feishu_setup` reports the download failure.
 - Writing back to Feishu (sending a message, creating a doc) is left to the agent running `lark-cli` in a shell,
