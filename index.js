@@ -35,8 +35,47 @@ const ARCHIVE_URLS = [
   `https://github.com/larksuite/cli/releases/download/v${CLI_VERSION}/${ARCHIVE}`,
 ];
 
-/** Scopes requested by the sign-in button; narrow with DSH_FEISHU_SCOPES. */
-const LOGIN_DOMAINS = process.env.DSH_FEISHU_SCOPES ?? 'im,docs,drive,wiki,contact';
+/**
+ * Scopes requested when signing in.
+ *
+ * Every scope in this list must also be enabled for the app in the Feishu developer console,
+ * so the default is only what the read-only timeline tools call: listing chats, reading a
+ * chat's messages as the signed-in user, and searching messages. Requesting whole domains
+ * pulls in about ninety scopes, most of which the plugin never calls.
+ */
+const READ_SCOPES = [
+  'offline_access',                     // refresh tokens, so a restart does not need a new sign-in
+  'im:chat:read',                        // list and search the user's chats
+  'im:message:readonly',                 // read one chat's messages
+  'im:message.group_msg:get_as_user',    // group messages as the user, which is how a group is read
+  'search:message',                      // feishu_message_search
+];
+
+/** Extra scopes the write tools need; requested only when those tools are used. */
+const WRITE_SCOPES = [
+  'docx:document:create',
+  'docx:document:write_only',
+  'base:record:create',
+  'task:task:write',
+];
+
+/**
+ * The `auth login` arguments that request authorization.
+ *
+ * `DSH_FEISHU_SCOPES` replaces the scope list; `DSH_FEISHU_DOMAINS` asks for whole domains
+ * instead, which the CLI expands to every scope it knows for them.
+ */
+function loginArgs() {
+  const domains = process.env.DSH_FEISHU_DOMAINS;
+  if (typeof domains === 'string' && domains.trim() !== '') {
+    return ['--domain', domains.trim()];
+  }
+  const scopes = process.env.DSH_FEISHU_SCOPES;
+  const list = typeof scopes === 'string' && scopes.trim() !== ''
+    ? scopes.trim()
+    : READ_SCOPES.join(',');
+  return ['--scope', list];
+}
 
 /** Hosts `control.offer()` accepts an authorization link for. Subdomains also match. */
 const AUTHORIZATION_HOSTS = ['feishu.cn', 'larksuite.com', 'larkoffice.com'];
@@ -670,7 +709,7 @@ const tools = [
 
       const argv = kind === 'configure'
         ? ['config', 'init', '--new']
-        : ['auth', 'login', '--domain', LOGIN_DOMAINS];
+        : ['auth', 'login', ...loginArgs()];
       browserSteps[kind] = startBrowserStep(argv);
       await waitFor(() => browserSteps[kind].exited || browserSteps[kind].url !== undefined, 20_000);
 
@@ -1075,7 +1114,7 @@ export function apply(ctx) {
       control.stage('signingIn');
       const result = await control.run(
         'login',
-        ['auth', 'login', '--domain', LOGIN_DOMAINS, '--json'],
+        ['auth', 'login', ...loginArgs(), '--json'],
         signal,
         { awaitsUser: true, onLine: (_stream, line) => offerLink(control, line) },
       );

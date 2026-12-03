@@ -104,7 +104,26 @@ instead of running them silently.
 |---|---|---|
 | `DSH_FEISHU_CLI_VERSION` | `1.0.100` | lark-cli release to install |
 | `DSH_FEISHU_CLI_DIR` | `~/.dsh-feishu-cli` | Where the binary lives |
-| `DSH_FEISHU_SCOPES` | `im,docs,drive,wiki,contact` | Scopes requested when signing in |
+| `DSH_FEISHU_SCOPES` | the five read scopes below | Comma-separated scopes requested when signing in |
+| `DSH_FEISHU_DOMAINS` | unset | Ask for whole domains instead, e.g. `im,docs`; the CLI expands each to every scope it knows |
+
+## Permissions
+
+Signing in requests only the scopes the read-only tools call, because **every requested scope must also be
+enabled for the app in the Feishu developer console** — asking for more than the app has produces
+*insufficient permission* at sign-in:
+
+| Scope | Why |
+|---|---|
+| `im:chat:read` | List and search the chats you belong to |
+| `im:message:readonly` | Read one chat's messages |
+| `im:message.group_msg:get_as_user` | Read group messages as you, which is how a group is read |
+| `search:message` | `feishu_message_search` |
+| `offline_access` | Refresh tokens, so a restart does not need a new sign-in |
+
+Sender names arrive inside each message, so no contact scope is needed. The write tools additionally need
+`docx:document:create`, `docx:document:write_only`, `base:record:create`, and `task:task:write`; add them with
+`DSH_FEISHU_SCOPES` once the app has them enabled.
 
 ## Switching apps
 
