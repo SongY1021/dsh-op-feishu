@@ -39,25 +39,26 @@ const ARCHIVE_URLS = [
  * Scopes requested when signing in.
  *
  * Every scope in this list must also be enabled for the app in the Feishu developer console,
- * so the default is only what the read-only timeline tools call: listing chats, reading a
- * chat's messages as the signed-in user, and searching messages. Requesting whole domains
- * pulls in about ninety scopes, most of which the plugin never calls.
+ * so the default covers only what this plugin's tools call: reading a chat's messages as the
+ * signed-in user, searching messages, and writing the resulting timeline into a document.
+ * Requesting whole domains pulls in about ninety scopes, most of which the plugin never calls.
  */
-const READ_SCOPES = [
+const DEFAULT_SCOPES = [
   'offline_access',                     // refresh tokens, so a restart does not need a new sign-in
   'im:chat:read',                        // list and search the user's chats
   'im:message:readonly',                 // read one chat's messages
   'im:message.group_msg:get_as_user',    // group messages as the user, which is how a group is read
   'search:message',                      // feishu_message_search
+  'docx:document:create',                // feishu_doc_write, creating a document
+  'docx:document:readonly',              // locating the insertion point when appending
+  'docx:document:write_only',            // feishu_doc_write, appending to a document
 ];
 
-/** Extra scopes the write tools need; requested only when those tools are used. */
-const WRITE_SCOPES = [
-  'docx:document:create',
-  'docx:document:write_only',
-  'base:record:create',
-  'task:task:write',
-];
+/**
+ * Scopes the Base and task tools need, left out of the default so a timeline session asks for
+ * nothing it will not use. Add them through `DSH_FEISHU_SCOPES` once the app has them enabled.
+ */
+const OPTIONAL_WRITE_SCOPES = ['base:record:create', 'task:task:write'];
 
 /**
  * The `auth login` arguments that request authorization.
@@ -73,7 +74,7 @@ function loginArgs() {
   const scopes = process.env.DSH_FEISHU_SCOPES;
   const list = typeof scopes === 'string' && scopes.trim() !== ''
     ? scopes.trim()
-    : READ_SCOPES.join(',');
+    : DEFAULT_SCOPES.join(',');
   return ['--scope', list];
 }
 
@@ -1264,4 +1265,4 @@ export function apply(ctx) {
 }
 
 // Exported so the installer can be exercised without a running Harness.
-export { installCli, readTarEntry, readZipEntry, EXECUTABLE };
+export { DEFAULT_SCOPES, OPTIONAL_WRITE_SCOPES, installCli, readTarEntry, readZipEntry, EXECUTABLE };

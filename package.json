@@ -1,7 +1,7 @@
 {
   "name": "dsh-op-feishu",
-  "version": "1.2.1",
-  "description": "DeepSeek Harness plugin for Feishu: installs the official lark-cli, signs in with device flow, and adds read-only tools that turn a Feishu group chat into an event timeline.",
+  "version": "1.2.2",
+  "description": "DeepSeek Harness plugin for Feishu: installs the official lark-cli, signs in with device flow, and adds tools that turn a Feishu group chat into an event timeline and write it back to a document.",
   "keywords": [
     "dsh",
     "dsh-plugin",

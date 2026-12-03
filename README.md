@@ -109,7 +109,7 @@ instead of running them silently.
 
 ## Permissions
 
-Signing in requests only the scopes the read-only tools call, because **every requested scope must also be
+Signing in requests only the scopes this plugin's tools call, because **every requested scope must also be
 enabled for the app in the Feishu developer console** — asking for more than the app has produces
 *insufficient permission* at sign-in:
 
@@ -120,10 +120,20 @@ enabled for the app in the Feishu developer console** — asking for more than t
 | `im:message.group_msg:get_as_user` | Read group messages as you, which is how a group is read |
 | `search:message` | `feishu_message_search` |
 | `offline_access` | Refresh tokens, so a restart does not need a new sign-in |
+| `docx:document:create` | `feishu_doc_write`, creating a document |
+| `docx:document:readonly` | Locating the insertion point when appending |
+| `docx:document:write_only` | `feishu_doc_write`, appending to a document |
 
-Sender names arrive inside each message, so no contact scope is needed. The write tools additionally need
-`docx:document:create`, `docx:document:write_only`, `base:record:create`, and `task:task:write`; add them with
-`DSH_FEISHU_SCOPES` once the app has them enabled.
+Sender names arrive inside each message, so no contact scope is needed. The Base and task tools need
+`base:record:create` and `task:task:write`, which are **not** requested by default; add them with
+`DSH_FEISHU_SCOPES` once the app has them enabled, for example:
+
+```powershell
+$env:DSH_FEISHU_SCOPES = (@('offline_access','im:chat:read','im:message:readonly',
+  'im:message.group_msg:get_as_user','search:message','docx:document:create',
+  'docx:document:readonly','docx:document:write_only','base:record:create',
+  'task:task:write') -join ',')
+```
 
 ## Switching apps
 
